@@ -1149,7 +1149,7 @@ var ROUTING = {
 var DEFAULT_BASE_URL = "https://khavion.com";
 var KEY_PAGE_URL = "https://khavion.com/tools/api-key";
 var FREE_FINDING_LIMIT = 3;
-var FREE_NOTICE = `Free work-email key unlocks every finding, the quote total, the recommended next step, and a report link: ${KEY_PAGE_URL}`;
+var FREE_NOTICE = `Free work-email key opens every finding, the quote total, the recommended next step, and a report link: ${KEY_PAGE_URL}`;
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -25530,14 +25530,6 @@ function formatUsd(cents) {
     maximumFractionDigits: 0
   }).format(cents / 100);
 }
-var SCORE_DEDUCTION = { critical: 10, high: 5, medium: 2, low: 1, info: 0 };
-function postureScore(bySeverity) {
-  let score = 100;
-  for (const severity of Object.keys(SCORE_DEDUCTION)) {
-    score -= SCORE_DEDUCTION[severity] * (bySeverity[severity] ?? 0);
-  }
-  return Math.max(0, score);
-}
 function isValidationFinding(finding) {
   return finding.provider === "craft" || finding.ruleId.startsWith("aws-val-");
 }
@@ -25604,6 +25596,83 @@ function recommendedFrom(offers) {
   return pick2 ? { key: pick2.key, name: pick2.name, priceLabel: pick2.priceLabel, rationale: pick2.rationale } : null;
 }
 
+// lib/reviewer/score.ts
+var SEVERITY_POINTS = { critical: 10, high: 5, medium: 2, low: 1, info: 0 };
+var BASIS_WEIGHT = { observed: 1, absence: 0.5, advisory: 0.4 };
+var PILLAR_CAP = {
+  security: 30,
+  reliability: 22,
+  operations: 16,
+  performance: 12,
+  cost: 12,
+  sustainability: 8
+};
+var RELATED_WEIGHT = 0.25;
+var MIN_SERVICES = 3;
+var SATURATION = 3;
+var BY_ID2 = new Map(ACTIVE_RULES.map((rule) => [rule.id, rule]));
+function ruleBasis(ruleId) {
+  const rule = BY_ID2.get(ruleId);
+  if (!rule) return "observed";
+  const t = rule.triggers;
+  if ((t.absent_categories?.length ?? 0) + (t.absent_tokens?.length ?? 0) > 0) return "absence";
+  if (t.services_any.length > 0) return "advisory";
+  return "observed";
+}
+var QUESTION_CAUSE = {
+  SEC08: "data-protection",
+  SEC09: "data-protection",
+  SEC05: "network-exposure",
+  SEC03: "network-exposure",
+  SEC02: "secrets-identity",
+  SEC04: "observability",
+  OPS08: "observability",
+  REL11: "observability",
+  REL07: "resilience",
+  REL09: "resilience",
+  REL10: "resilience"
+};
+var ID_CAUSES = [
+  [/(waf|privatelink|egress|public|network|traffic|topo|bastion|session-manager|segment|firewall|nsg)/, "network-exposure"],
+  [/(secret|vault)/, "secrets-identity"],
+  [/(tls|encrypt|crypt|kms|key-)/, "data-protection"]
+];
+function rootCauseKey(finding) {
+  const rule = BY_ID2.get(finding.ruleId);
+  const question = rule?.bp_id?.split("-BP")[0] ?? "";
+  const cause = QUESTION_CAUSE[question] ?? ID_CAUSES.find(([re]) => re.test(finding.ruleId))?.[1] ?? finding.ruleId;
+  return `${finding.pillar}:${cause}`;
+}
+function scoreFindings(findings, serviceCount) {
+  const services = Math.max(MIN_SERVICES, Math.floor(serviceCount) || 0);
+  const groups = /* @__PURE__ */ new Map();
+  for (const f of findings) {
+    const points = SEVERITY_POINTS[f.severity] * BASIS_WEIGHT[ruleBasis(f.ruleId)];
+    if (points <= 0) continue;
+    const key = rootCauseKey(f);
+    const list = groups.get(key);
+    if (list) list.push(points);
+    else groups.set(key, [points]);
+  }
+  const raw = Object.fromEntries(PILLARS.map((p) => [p, 0]));
+  for (const [key, list] of groups) {
+    const pillar = key.slice(0, key.indexOf(":"));
+    const sorted = [...list].sort((a, b) => b - a);
+    raw[pillar] += sorted[0] + RELATED_WEIGHT * sorted.slice(1).reduce((a, b) => a + b, 0);
+  }
+  const pillars = {};
+  let penalty = 0;
+  for (const pillar of PILLARS) {
+    const lost = 1 - Math.exp(-(raw[pillar] / services) / SATURATION);
+    penalty += PILLAR_CAP[pillar] * lost;
+    pillars[pillar] = Math.round(100 * (1 - lost));
+  }
+  return { score: Math.max(0, Math.min(100, Math.round(100 - penalty))), pillars };
+}
+function postureScore(findings, serviceCount) {
+  return scoreFindings(findings, serviceCount).score;
+}
+
 // lib/reviewer/report.ts
 var DEFAULT_CONTEXT = {
   mode: "engineering",
@@ -25612,7 +25681,8 @@ var DEFAULT_CONTEXT = {
   production: false,
   purpose: "general",
   aiDetected: false,
-  llmApp: false
+  llmApp: false,
+  serviceCount: 0
 };
 
 // lib/reviewer/engine.ts
@@ -25620,6 +25690,10 @@ var SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 var HIGH_SEVERITY = /* @__PURE__ */ new Set(["critical", "high"]);
 var LOW_EFFORT_MAX_HOURS = 8;
 var MIN_STACK_FOR_ABSENCE = 3;
+var MIN_STACK_FOR_ABSENCE_PARTIAL = 8;
+function isSpecificPattern(pattern) {
+  return /[\s\\[\](){}=_:+*?]/.test(pattern) || pattern.length > 11;
+}
 var regexCache = /* @__PURE__ */ new Map();
 function safeRegex(pattern) {
   const cached2 = regexCache.get(pattern);
@@ -25645,17 +25719,19 @@ function cloudCount(providersPresent) {
   for (const p of providersPresent) if (CLOUD_PROVIDERS.has(p)) n += 1;
   return n;
 }
-function ruleMatches(rule, tokens, patternText, providersPresent, mode = "engineering") {
+function ruleMatches(rule, tokens, patternText, providersPresent, mode = "engineering", partialInput = false) {
   if (rule.triggers.craft_check || rule.triggers.partner_check) return false;
   if (rule.triggers.partner_only && mode !== "partner") return false;
   const serviceHit = rule.triggers.services_any.some((id) => tokens.has(id));
   const absentCategories = rule.triggers.absent_categories ?? [];
   const absentTokens = rule.triggers.absent_tokens ?? [];
   const hasAbsenceTrigger = absentCategories.length > 0 || absentTokens.length > 0;
-  const patternOk = rule.triggers.patterns_any?.some((p) => safeRegex(p).test(patternText)) ?? false;
+  const hitPatterns = rule.triggers.patterns_any?.filter((p) => safeRegex(p).test(patternText)) ?? [];
+  const patternOk = hitPatterns.length > 0;
+  const patternCanStandAlone = !partialInput || rule.triggers.services_any.length === 0 || hitPatterns.some(isSpecificPattern);
   const presentOk = !rule.triggers.present_any?.length || rule.triggers.present_any.some((id) => tokens.has(id));
-  const patternHit = presentOk && !hasAbsenceTrigger && providersPresent.has(rule.provider) && patternOk;
-  const absenceHit = presentOk && hasAbsenceTrigger && providersPresent.has(rule.provider) && tokens.size >= MIN_STACK_FOR_ABSENCE && absentCategories.every((category) => !categoryPresent(tokens, category)) && absentTokens.every((id) => !tokens.has(id)) && (rule.triggers.patterns_any ? patternOk : true);
+  const patternHit = presentOk && !hasAbsenceTrigger && providersPresent.has(rule.provider) && patternOk && patternCanStandAlone;
+  const absenceHit = presentOk && hasAbsenceTrigger && providersPresent.has(rule.provider) && tokens.size >= (partialInput ? MIN_STACK_FOR_ABSENCE_PARTIAL : MIN_STACK_FOR_ABSENCE) && absentCategories.every((category) => !categoryPresent(tokens, category)) && absentTokens.every((id) => !tokens.has(id)) && (rule.triggers.patterns_any ? patternOk : true);
   const minClouds = rule.triggers.min_cloud_providers ?? 0;
   const multiCloudHit = minClouds >= 2 && cloudCount(providersPresent) >= minClouds && providersPresent.has(rule.provider);
   if (!serviceHit && !patternHit && !absenceHit && !multiCloudHit) return false;
@@ -25756,7 +25832,7 @@ function summarizeFindings(findings, context) {
     byPillar,
     eisenhower,
     totals,
-    score: postureScore(bySeverity),
+    score: postureScore(findings, context.serviceCount),
     recommendedOffer: recommendedFrom(offers),
     offers,
     context
@@ -25768,8 +25844,10 @@ function assembleReport(input2) {
     ...DEFAULT_CONTEXT,
     ...input2.context,
     aiDetected: hasAiService(tokens),
-    llmApp: readsAsLlmApp(tokens)
+    llmApp: readsAsLlmApp(tokens),
+    serviceCount: tokens.size
   };
+  const partialInput = input2.partialInput ?? Boolean(input2.partner?.iacText);
   const patternText = `${input2.intent} ${input2.ocrText ?? ""}`.toLowerCase();
   const providerCounts = /* @__PURE__ */ new Map();
   for (const id of tokens) {
@@ -25782,7 +25860,7 @@ function assembleReport(input2) {
     return rule ? [findingFromRule(rule, [hit.evidence])] : [];
   });
   const tokenFindings = ACTIVE_RULES.filter(
-    (rule) => ruleMatches(rule, tokens, patternText, providersPresent, context.mode)
+    (rule) => ruleMatches(rule, tokens, patternText, providersPresent, context.mode, partialInput)
   ).map((rule) => findingFromRule(rule, buildEvidence(rule, tokens, patternText, providersPresent, input2.ocrTrust)));
   for (const hit of evaluateTopology(input2.diagramStructure ?? null, tokens, providersPresent)) {
     const rule = ACTIVE_RULES.find((r) => r.triggers.topology_check === hit.checkId && r.provider === hit.provider);
@@ -25859,7 +25937,7 @@ function ruleHash(ruleId) {
   }
   return hash2.toString(16).padStart(8, "0");
 }
-var BY_ID2 = new Map(ACTIVE_RULES.map((rule) => [rule.id, rule]));
+var BY_ID3 = new Map(ACTIVE_RULES.map((rule) => [rule.id, rule]));
 
 // packages/core/src/review.ts
 var MAX_PATTERN_TEXT = 2e6;
@@ -25912,6 +25990,7 @@ function fromReport(report, base) {
     offers,
     recommendedOffer: offers.find((o) => o.recommended) ?? null,
     ruleIds: findings.map((f) => f.ruleId),
+    serviceCount: report.context?.serviceCount ?? 0,
     coverageNotes: report.coverageNotes
   };
 }
@@ -25938,6 +26017,7 @@ function reviewIac(files, options = {}) {
     intent: options.intent ?? "",
     ocrText: iacText,
     now: FIXED_NOW,
+    partialInput: true,
     context: contextFrom(options)
   });
   return fromReport(report, {
@@ -26032,9 +26112,9 @@ function acceptableReportUrl(value, baseUrl) {
   const khavion = url2.protocol === "https:" && isKhavionHost(url2.hostname);
   return sameOrigin || khavion ? url2.toString() : null;
 }
-async function requestReportLink(access, ruleIds) {
+async function requestReportLink(access, ruleIds, serviceCount = 0) {
   if (!access.key || !access.baseUrl || ruleIds.length === 0) return null;
-  const reply = await postJson(access, "/api/api-key/report", { key: access.key, ruleIds, mode: "engineering" });
+  const reply = await postJson(access, "/api/api-key/report", { key: access.key, ruleIds, mode: "engineering", serviceCount });
   if (!reply || reply.status !== 200 || typeof reply.json !== "object" || reply.json === null) return null;
   const body = reply.json;
   if (body.ok !== true) return null;
@@ -26125,7 +26205,7 @@ async function gateReview(result, options = {}) {
   if (result.ruleIds.length === 0) {
     return { ...keyed, reportNote: "There are no findings, so there is no report link." };
   }
-  const url2 = await requestReportLink(access, result.ruleIds);
+  const url2 = await requestReportLink(access, result.ruleIds, result.serviceCount);
   return url2 ? { ...keyed, reportUrl: url2 } : { ...keyed, reportNote: "A report link could not be created right now; the findings above are complete." };
 }
 function exceedsLevel(bySeverity, level) {
@@ -26354,7 +26434,7 @@ function buildComment(review, context) {
   out.push(
     "",
     "---",
-    "<sub>Rules-based and offline: no AI model is called. File contents and service lists stay on the runner. With a key, only the key and rule ids are sent to Khavion.</sub>"
+    "<sub>Rules-based and offline: no AI model is called. File contents and service lists stay on the runner. With a key, only the key, rule ids, and a count of services are sent to Khavion.</sub>"
   );
   const body = out.join("\n");
   if (body.length <= MAX_COMMENT_CHARS) return body;

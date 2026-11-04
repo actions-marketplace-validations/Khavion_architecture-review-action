@@ -51,7 +51,7 @@ Pull requests from forks get a read-only token from GitHub, so the comment canno
 
 Without a key the comment shows the top 3 findings by severity, each with its citation, plus counts for the rest, and says:
 
-> Free work-email key unlocks every finding, the quote total, the recommended next step, and a report link: https://khavion.com/tools/api-key
+> Free work-email key opens every finding, the quote total, the recommended next step, and a report link: https://khavion.com/tools/api-key
 
 With a valid key the comment lists every finding, an itemized quote total, the recommended next step, and a link to the report on khavion.com. Every price line ends with "Estimate, not an offer; final pricing by signed statement of work."
 
@@ -59,7 +59,7 @@ If the key cannot be checked, the comment falls back to the free output and says
 
 ## Privacy
 
-The review runs on the GitHub runner. File contents, service lists, and tokens are never sent to anyone. With a key, the Action makes two calls to khavion.com and nothing else: `POST /api/api-key/verify` with the key, and `POST /api/api-key/report` with the key and the rule ids of the findings.
+The review runs on the GitHub runner. File contents, service lists, and tokens are never sent to anyone. With a key, the Action makes two calls to khavion.com and nothing else: `POST /api/api-key/verify` with the key, and `POST /api/api-key/report` with the key, the rule ids of the findings, and one number: how many services were found.
 
 The Action does not use personal data for advertising or marketing, in line with the GitHub Marketplace Developer Agreement. It collects no analytics and sets no cookies.
 
